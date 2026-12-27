@@ -1,0 +1,169 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Library "build": type-check the shard and every spec file for each
+  # desktop target. --no-codegen needs no cross toolchain, only the
+  # target-specific stdlib bindings (flags like :windows / :darwin).
+  compile:
+    name: Compile ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-linux-gnu
+          - aarch64-linux-gnu
+          - x86_64-apple-darwin
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-msvc
+          - aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+      - uses: crystal-lang/install-crystal@v1
+      - run: shards install
+      - name: Type-check shard and specs
+        run: |
+          set -e
+          crystal build --no-codegen --target "${{ matrix.target }}" src/active_storage_cr.cr
+          for spec in spec/*_spec.cr; do
+            crystal build --no-codegen --target "${{ matrix.target }}" "$spec"
+          done
+
+  # Full spec suite natively on the three desktop OSes. The analyzers and
+  # transformers shell out to vips/identify/ffprobe, so each OS installs
+  # them; the S3 oracle group skips itself with a notice when MinIO is
+  # not reachable (Linux starts one).
+  spec:
+    name: Spec on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    # PostgreSQL is only reachable as a service container (Linux); the
+    # Windows job runs the suite against SQLite through the same
+    # ActiveRecord adapter layer (AS_TEST_URL).
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: latest
+
+      # --- Linux ---------------------------------------------------------
+      - name: "Linux: install vips, ImageMagick, ffmpeg, psql"
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libvips-tools imagemagick ffmpeg postgresql-client
+      - name: "Linux: create test database and tables"
+        if: runner.os == 'Linux'
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE crails_as_test"
+          psql -h 127.0.0.1 -U postgres -d crails_as_test -v ON_ERROR_STOP=1 -f db/ci_postgres.sql
+          echo "AS_TEST_URL=postgres://postgres:postgres@127.0.0.1:5432/crails_as_test" >> "$GITHUB_ENV"
+      # MinIO publishes single static binaries (no docker image needed —
+      # see PLAN.md); the S3 spec group connects to 127.0.0.1:9000.
+      - name: "Linux: start MinIO for the S3 oracle group"
+        if: runner.os == 'Linux'
+        continue-on-error: true # s3_spec skips itself when MinIO is down
+        run: |
+          wget -q https://dl.min.io/server/minio/release/linux-amd64/minio -O "$RUNNER_TEMP/minio"
+          wget -q https://dl.min.io/client/mc/release/linux-amd64/mc       -O "$RUNNER_TEMP/mc"
+          chmod +x "$RUNNER_TEMP/minio" "$RUNNER_TEMP/mc"
+          mkdir -p "$RUNNER_TEMP/minio-data"
+          MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin \
+            nohup "$RUNNER_TEMP/minio" server "$RUNNER_TEMP/minio-data" \
+            --address 127.0.0.1:9000 --console-address 127.0.0.1:9001 \
+            > "$RUNNER_TEMP/minio.log" 2>&1 &
+          for _ in $(seq 1 30); do
+            "$RUNNER_TEMP/mc" alias set ci http://127.0.0.1:9000 minioadmin minioadmin 2>/dev/null && break || sleep 2
+          done
+          "$RUNNER_TEMP/mc" mb --ignore-existing ci/as-crystal ci/as-oracle
+
+      # --- macOS ---------------------------------------------------------
+      - name: "macOS: install vips, ImageMagick, ffmpeg, PostgreSQL"
+        if: runner.os == 'macOS'
+        run: brew install vips imagemagick ffmpeg postgresql@17
+      - name: "macOS: start PostgreSQL and create test database"
+        if: runner.os == 'macOS'
+        run: |
+          PGBIN="$(brew --prefix postgresql@17)/bin"
+          "$PGBIN/initdb" -D "$RUNNER_TEMP/pgdata"
+          "$PGBIN/pg_ctl" -D "$RUNNER_TEMP/pgdata" -l "$RUNNER_TEMP/pg.log" -w start
+          "$PGBIN/createdb" crails_as_test
+          "$PGBIN/psql" -d crails_as_test -v ON_ERROR_STOP=1 -f db/ci_postgres.sql
+          echo "AS_TEST_URL=postgres://$(whoami)@127.0.0.1:5432/crails_as_test" >> "$GITHUB_ENV"
+
+      # --- Windows -------------------------------------------------------
+      - name: "Windows: install ImageMagick and ffmpeg"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install --no-progress imagemagick ffmpeg
+      # libvips prebuilt binaries (MXE build) — vips/vipsheader on PATH.
+      - name: "Windows: install vips"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\vips.zip"
+          $dst = "$env:RUNNER_TEMP\vips"
+          Invoke-WebRequest https://github.com/libvips/build-win64-mxe/releases/download/v8.19.0/vips-dev-x64-all-8.19.0.zip -OutFile $zip
+          Expand-Archive $zip -DestinationPath $dst
+          $bin = (Get-ChildItem -Path $dst -Recurse -Filter vips.exe | Select-Object -First 1).DirectoryName
+          Add-Content $env:GITHUB_PATH $bin
+      # sqlite3.dll (link + runtime for the sqlite3 shard) and the CLI.
+      # The download page embeds a stable CSV of current product URLs —
+      # scrape it instead of pinning a version.
+      - name: "Windows: install SQLite"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $page = (Invoke-WebRequest https://www.sqlite.org/download.html).Content
+          $dll  = [regex]::Match($page, '(\d+/sqlite-dll-win-x64-\d+\.zip)').Groups[1].Value
+          $tool = [regex]::Match($page, '(\d+/sqlite-tools-win-x64-\d+\.zip)').Groups[1].Value
+          $dir = "$env:RUNNER_TEMP\sqlite"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Invoke-WebRequest "https://www.sqlite.org/$dll"  -OutFile "$env:RUNNER_TEMP\sqlite-dll.zip"
+          Invoke-WebRequest "https://www.sqlite.org/$tool" -OutFile "$env:RUNNER_TEMP\sqlite-tools.zip"
+          Expand-Archive "$env:RUNNER_TEMP\sqlite-dll.zip"   -DestinationPath $dir
+          Expand-Archive "$env:RUNNER_TEMP\sqlite-tools.zip" -DestinationPath $dir
+          Add-Content $env:GITHUB_PATH $dir
+          Add-Content $env:GITHUB_ENV "AS_TEST_URL=sqlite3:tmp/as_ci_test.db"
+      - name: "Windows: create SQLite test database"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force tmp | Out-Null
+          sqlite3 tmp/as_ci_test.db ".read db/ci_sqlite.sql"
+
+      - name: Install shards
+        run: shards install
+
+      - name: Spec
+        run: crystal spec

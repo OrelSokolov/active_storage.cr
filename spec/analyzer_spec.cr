@@ -104,6 +104,20 @@ ANALYZER_CASES = {
   },
 }
 
+# Round the "duration" field of an analyzer metadata JSON to 0.1s (see
+# the comparison note in the spec body below). Non-JSON case values
+# ("falsy"/"truthy"/"true") pass through unchanged.
+def coarse_duration(json : String) : String
+  parsed = JSON.parse(json)
+  raw = parsed.as_h?.try(&.["duration"]?)
+  if raw && (duration = raw.as_f?)
+    parsed.as_h["duration"] = JSON::Any.new(duration.round(1))
+  end
+  parsed.to_s
+rescue JSON::ParseException
+  json
+end
+
 describe "active_storage analyzer oracle (activestorage 8.1.4)" do
   # Clean tables HERE, not at load time: load-time DELETEs would wipe
   # rows other spec groups create during their own load phase (they
@@ -125,7 +139,12 @@ describe "active_storage analyzer oracle (activestorage 8.1.4)" do
       end
       # Strip the gem-only {"identified":true,} prefix (header note).
       normalized = expected.sub(/^\{"identified":true,/, "{")
-      result.strip.should eq(normalized.strip), <<-MSG
+      # ffprobe builds disagree on MP3 stream duration (Xing header vs
+      # frame count: 5.041633 vs 5.0 for the same fixture) — the gem
+      # reads audio_stream["duration"] raw, so the oracle pins the
+      # capture machine's ffprobe. Compare durations rounded to 0.1s;
+      # every other field stays byte-exact.
+      coarse_duration(result.strip).should eq(coarse_duration(normalized.strip)), <<-MSG
         #{id}:
           expected: #{normalized.inspect}
           got:      #{result.inspect}

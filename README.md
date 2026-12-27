@@ -1,5 +1,7 @@
 # active_storage.cr
 
+[![CI](https://github.com/OrelSokolov/active_storage.cr/actions/workflows/ci.yml/badge.svg)](https://github.com/OrelSokolov/active_storage.cr/actions/workflows/ci.yml)
+
 A 1:1 Crystal port of **activestorage 8.1.4** (the Rails engine) under the
 same `ActiveStorage` namespace: `has_one_attached`/`has_many_attached` on
 ActiveRecord models, Disk and S3/MinIO services, image variants (via the
@@ -150,11 +152,16 @@ Full list with rationale: `PLAN.md` (Russian).
 ## Testing
 
 ```sh
-crystal spec   # 113/113 — needs local PostgreSQL (db crails_as_test)
+crystal spec   # needs a test database (see below)
 ```
 
-The S3 group additionally needs MinIO on `127.0.0.1:9000` (buckets
-`as-oracle`, `as-crystal`); without it those specs skip with a notice.
+The default `AS_TEST_URL` is `postgres://root@/crails_as_test?host=/var/run/postgresql`
+(PostgreSQL); any URL works — including `sqlite3:…`, which the Windows CI
+runner uses. The tables live in `db/ci_postgres.sql` / `db/ci_sqlite.sql`.
+CI runs the whole matrix on GitHub Actions: Linux, macOS and Windows —
+Linux with a live MinIO and PostgreSQL, Windows on SQLite. The S3 group
+additionally needs MinIO on `127.0.0.1:9000` (buckets `as-oracle`,
+`as-crystal`); without it those specs skip with a notice.
 Oracle cases recorded from activestorage 8.1.4: 27 core
 (`oracle/cases.rb`), 19 has_many_attached (`cases_many.rb`), 16
 signed_id (`cases_signed_id.rb`), 37 S3/direct-upload against live MinIO
