@@ -26,15 +26,17 @@ module ActiveStorage
     def initialize(@transformations : Hash(String, Value))
     end
 
-    # reverse_merge(defaults): keys already present win; missing defaults
-    # are inserted FIRST (Ruby's defaults.merge(self) keeps the defaults'
-    # order, then appends the existing keys) — so `default_to({"format" =>
-    # f})` on {resize_to_limit: …} yields format-first insertion order.
+    # reverse_merge(defaults): the explicit transformations win, and the
+    # defaults' keys keep the first positions in insertion order (Ruby's
+    # defaults.merge(self) keeps the defaults' order, then appends the
+    # new keys) — so `default_to({"format" => f})` on {resize_to_limit: …}
+    # yields format-first insertion order. Hash#[]= overwrites an
+    # existing key in place, so the single pass below is exactly that.
     def default_to(defaults : Hash(String, V)) : Variation forall V
       merged = {} of String => Value
       defaults.each { |k, v| merged[k] = v }
       @transformations.each do |k, v|
-        merged[k] = v unless merged[k]?
+        merged[k] = v
       end
       Variation.new(merged)
     end
