@@ -70,14 +70,14 @@ jobs:
           crystal: latest
 
       # --- Linux ---------------------------------------------------------
-      # libvips-dev pulls the runtime libvips42 (libvips.so.42 for the
-      # `-l:libvips.so.42` directive from image_processing_cr) and
-      # libglib2.0-dev the libglib-2.0/libgobject-2.0 dev symlinks the
-      # spec link line needs. apt's ImageMagick is 6 (identify/convert,
-      # no `magick`); MiniMagick probes `magick -version` at run time.
-      - name: "Linux: install vips, ImageMagick, ffmpeg, libvips/glib dev"
+      # The spec link line needs libvips.so.42 (image_processing_cr's
+      # `-l:libvips.so.42` directive — runtime package libvips42 is
+      # enough, libvips-dev drags in ~300 dev packages for 11 minutes)
+      # and the libglib-2.0/libgobject-2.0 dev symlinks (libglib2.0-dev).
+      # apt's ImageMagick is 7 (magick + legacy identify).
+      - name: "Linux: install vips, ImageMagick, ffmpeg, glib dev"
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libvips-dev libvips-tools imagemagick ffmpeg libglib2.0-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libvips42 libvips-tools imagemagick ffmpeg libglib2.0-dev
       - name: "Linux: start PostgreSQL"
         if: runner.os == 'Linux'
         run: |
@@ -93,12 +93,17 @@ jobs:
           echo "AS_TEST_URL=postgres://postgres:postgres@127.0.0.1:5432/crails_as_test" >> "$GITHUB_ENV"
       # MinIO publishes single static binaries (no docker image needed —
       # see PLAN.md); the S3 spec group connects to 127.0.0.1:9000.
+      # dl.min.io is not reliable from the runners (wget exit 8), so the
+      # binaries come from pinned GitHub releases — the newest minio tag
+      # (RELEASE.2025-10-15) ships no assets, hence the September one.
+      # Without -q on wget: the step is continue-on-error (s3_spec skips
+      # itself when MinIO is down), so a failed download has to be visible.
       - name: "Linux: start MinIO for the S3 oracle group"
         if: runner.os == 'Linux'
         continue-on-error: true # s3_spec skips itself when MinIO is down
         run: |
-          wget -q https://dl.min.io/server/minio/release/linux-amd64/minio -O "$RUNNER_TEMP/minio"
-          wget -q https://dl.min.io/client/mc/release/linux-amd64/mc       -O "$RUNNER_TEMP/mc"
+          wget "https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z" -O "$RUNNER_TEMP/minio"
+          wget "https://github.com/minio/mc/releases/download/RELEASE.2025-08-13T08-35-41Z/mc.linux-amd64.RELEASE.2025-08-13T08-35-41Z" -O "$RUNNER_TEMP/mc"
           chmod +x "$RUNNER_TEMP/minio" "$RUNNER_TEMP/mc"
           mkdir -p "$RUNNER_TEMP/minio-data"
           MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin \
@@ -130,10 +135,16 @@ jobs:
       # --- Windows -------------------------------------------------------
       # The runner image ships ImageMagick 7 installed without the
       # legacy_support task (magick.exe only), but analyzer.cr shells out
-      # to `identify`. --force reinstalls the already-present package
-      # with /LegacySupport=true (the params reach the imagemagick.app
-      # dependency, whose script also drops ImageMagick's bundled
-      # outdated ffmpeg from the install so choco's wins). The Inno
+      # to `identify`. choco does not re-run an already-installed
+      # dependency even with --force (only the `imagemagick` meta package
+      # is "reinstalled", imagemagick.app stays as is — seen in the
+      # logs), so the package carrying the installer, imagemagick.app, is
+      # reinstalled directly with /LegacySupport=true; its script
+      # uninstalls the current copy first and keeps ImageMagick's bundled
+      # outdated ffmpeg off the install so choco's wins. Should
+      # identify.exe still be missing, fall back to a copy of magick.exe
+      # under the legacy name — that is what the legacy_support task
+      # installs anyway; IM7 picks the tool from argv[0]. The Inno
       # installer's PATH edit is not visible to later steps — add the
       # install dir explicitly, and fail here rather than in a spec if
       # identify.exe is still missing.
@@ -141,10 +152,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          choco install ffmpeg imagemagick --force -y --no-progress --params "/LegacySupport=true"
+          choco install ffmpeg -y --no-progress
+          choco install imagemagick.app --force -y --no-progress --params "/LegacySupport=true"
           $im = Get-ChildItem "C:\Program Files" -Directory -Filter "ImageMagick*" |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if (-not $im -or -not (Test-Path "$($im.FullName)\identify.exe")) { throw "ImageMagick legacy tools are missing" }
+          if (-not $im) { throw "ImageMagick is not installed" }
+          if (-not (Test-Path "$($im.FullName)\identify.exe")) {
+            Copy-Item "$($im.FullName)\magick.exe" "$($im.FullName)\identify.exe"
+          }
           Add-Content $env:GITHUB_PATH $im.FullName
           & "$($im.FullName)\identify.exe" -version
           $ff = ffprobe -version
