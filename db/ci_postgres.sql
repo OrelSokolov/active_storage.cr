@@ -1,7 +1,7 @@
 -- CI test schema (PostgreSQL): the tables the spec suite assumes in the
 -- test database, matching db/schema.yml — the model codegen source. The
 -- local dev database is crails_as_test (see README "Testing"); CI
--- applies this file to a fresh service-container database.
+-- applies this file to a fresh local PostgreSQL on each OS.
 CREATE TABLE IF NOT EXISTS active_storage_blobs (
   id           bigserial PRIMARY KEY,
   key          varchar NOT NULL,

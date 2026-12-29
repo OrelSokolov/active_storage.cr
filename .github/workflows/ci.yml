@@ -44,9 +44,12 @@ jobs:
           done
 
   # Full spec suite natively on the three desktop OSes. The analyzers and
-  # transformers shell out to vips/identify/ffprobe, so each OS installs
-  # them; the S3 oracle group skips itself with a notice when MinIO is
-  # not reachable (Linux starts one).
+  # transformers shell out to identify/magick/ffprobe/ffmpeg and the spec
+  # binary links libvips (image_processing_cr), so each OS installs the
+  # CLI tools, the dev libs and a local PostgreSQL; the S3 oracle group
+  # skips itself with a notice when MinIO is not reachable (Linux starts
+  # one). On Windows this job provides the libvips DLLs for run time; the
+  # MSVC import libs for the link are image_processing_cr's business.
   spec:
     name: Spec on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -55,21 +58,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    # PostgreSQL is only reachable as a service container (Linux); the
-    # Windows job runs the suite against SQLite through the same
-    # ActiveRecord adapter layer (AS_TEST_URL).
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
+    # No `services:` here: GitHub Actions runs service containers through
+    # Docker, which the hosted macOS/Windows runners do not have, so a
+    # job-level service kills those jobs at "Initialize containers" before
+    # any step runs. Each OS starts its own PostgreSQL instead
+    # (preinstalled on the Linux runner image, choco on Windows).
     steps:
       - uses: actions/checkout@v7
       - uses: crystal-lang/install-crystal@v1
@@ -77,9 +70,19 @@ jobs:
           crystal: latest
 
       # --- Linux ---------------------------------------------------------
-      - name: "Linux: install vips, ImageMagick, ffmpeg, psql"
+      # libvips-dev pulls the runtime libvips42 (libvips.so.42 for the
+      # `-l:libvips.so.42` directive from image_processing_cr) and
+      # libglib2.0-dev the libglib-2.0/libgobject-2.0 dev symlinks the
+      # spec link line needs. apt's ImageMagick is 6 (identify/convert,
+      # no `magick`); MiniMagick probes `magick -version` at run time.
+      - name: "Linux: install vips, ImageMagick, ffmpeg, libvips/glib dev"
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libvips-tools imagemagick ffmpeg postgresql-client
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libvips-dev libvips-tools imagemagick ffmpeg libglib2.0-dev
+      - name: "Linux: start PostgreSQL"
+        if: runner.os == 'Linux'
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres'"
       - name: "Linux: create test database and tables"
         if: runner.os == 'Linux'
         env:
@@ -120,13 +123,37 @@ jobs:
           "$PGBIN/createdb" crails_as_test
           "$PGBIN/psql" -d crails_as_test -v ON_ERROR_STOP=1 -f db/ci_postgres.sql
           echo "AS_TEST_URL=postgres://$(whoami)@127.0.0.1:5432/crails_as_test" >> "$GITHUB_ENV"
+          # brew's lib dir (libvips dylib) is not in Apple ld's default
+          # search path on the runners.
+          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
 
       # --- Windows -------------------------------------------------------
-      - name: "Windows: install ImageMagick and ffmpeg"
+      # The runner image ships ImageMagick 7 installed without the
+      # legacy_support task (magick.exe only), but analyzer.cr shells out
+      # to `identify`. --force reinstalls the already-present package
+      # with /LegacySupport=true (the params reach the imagemagick.app
+      # dependency, whose script also drops ImageMagick's bundled
+      # outdated ffmpeg from the install so choco's wins). The Inno
+      # installer's PATH edit is not visible to later steps — add the
+      # install dir explicitly, and fail here rather than in a spec if
+      # identify.exe is still missing.
+      - name: "Windows: install ffmpeg, ImageMagick with legacy tools"
         if: runner.os == 'Windows'
         shell: pwsh
-        run: choco install --no-progress imagemagick ffmpeg
-      # libvips prebuilt binaries (MXE build) — vips/vipsheader on PATH.
+        run: |
+          choco install ffmpeg imagemagick --force -y --no-progress --params "/LegacySupport=true"
+          $im = Get-ChildItem "C:\Program Files" -Directory -Filter "ImageMagick*" |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $im -or -not (Test-Path "$($im.FullName)\identify.exe")) { throw "ImageMagick legacy tools are missing" }
+          Add-Content $env:GITHUB_PATH $im.FullName
+          & "$($im.FullName)\identify.exe" -version
+          $ff = ffprobe -version
+          $ff[0]
+      # libvips (MXE build): bin/ on PATH gives the vips CLI and, above
+      # all, libvips-42.dll plus the glib/gobject DLLs the FFI binding
+      # loads at run time. VIPS_HOME is exposed for the link side; the
+      # MSVC import libs for glib-2.0/gobject-2.0/libvips are up to
+      # image_processing_cr (its lib/ here holds MinGW .dll.a only).
       - name: "Windows: install vips"
         if: runner.os == 'Windows'
         shell: pwsh
@@ -137,33 +164,76 @@ jobs:
           Expand-Archive $zip -DestinationPath $dst
           $bin = (Get-ChildItem -Path $dst -Recurse -Filter vips.exe | Select-Object -First 1).DirectoryName
           Add-Content $env:GITHUB_PATH $bin
-      # sqlite3.dll (link + runtime for the sqlite3 shard) and the CLI.
-      # The download page embeds a stable CSV of current product URLs —
-      # scrape it instead of pinning a version.
-      - name: "Windows: install SQLite"
+          Add-Content $env:GITHUB_ENV "VIPS_HOME=$(Split-Path -Parent $bin)"
+      # PostgreSQL 16 (choco, service auto-started; user postgres /
+      # password postgres) — the same setup as the other *.cr CIs, so the
+      # suite runs against PostgreSQL on every OS.
+      - name: "Windows: install PostgreSQL, create test database"
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $page = (Invoke-WebRequest https://www.sqlite.org/download.html).Content
-          $dll  = [regex]::Match($page, '(\d+/sqlite-dll-win-x64-\d+\.zip)').Groups[1].Value
-          $tool = [regex]::Match($page, '(\d+/sqlite-tools-win-x64-\d+\.zip)').Groups[1].Value
-          $dir = "$env:RUNNER_TEMP\sqlite"
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          Invoke-WebRequest "https://www.sqlite.org/$dll"  -OutFile "$env:RUNNER_TEMP\sqlite-dll.zip"
-          Invoke-WebRequest "https://www.sqlite.org/$tool" -OutFile "$env:RUNNER_TEMP\sqlite-tools.zip"
-          Expand-Archive "$env:RUNNER_TEMP\sqlite-dll.zip"   -DestinationPath $dir
-          Expand-Archive "$env:RUNNER_TEMP\sqlite-tools.zip" -DestinationPath $dir
-          Add-Content $env:GITHUB_PATH $dir
-          Add-Content $env:GITHUB_ENV "AS_TEST_URL=sqlite3:tmp/as_ci_test.db"
-      - name: "Windows: create SQLite test database"
+          choco install postgresql16 --params '/Password:postgres' -y --no-progress
+          $pg = "C:\Program Files\PostgreSQL\16\bin"
+          $ready = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            & "$pg\pg_isready" -h localhost -p 5432; if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $ready) { throw "PostgreSQL did not come up" }
+          $env:PGPASSWORD = 'postgres'
+          & "$pg\createdb" -U postgres -h localhost crails_as_test
+          if ($LASTEXITCODE -ne 0) { throw "createdb failed" }
+          & "$pg\psql" -U postgres -h localhost -d crails_as_test -v ON_ERROR_STOP=1 -f "$env:GITHUB_WORKSPACE\db\ci_postgres.sql"
+          if ($LASTEXITCODE -ne 0) { throw "schema creation failed" }
+          Add-Content $env:GITHUB_ENV "AS_TEST_URL=postgres://postgres:postgres@127.0.0.1:5432/crails_as_test"
+      # active_record_cr links sqlite3 unconditionally; the runner has
+      # neither sqlite3.lib nor sqlite3.dll — the preinstalled vcpkg
+      # provides both.
+      - name: "Windows: sqlite3 (import lib + dll via vcpkg)"
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force tmp | Out-Null
-          sqlite3 tmp/as_ci_test.db ".read db/ci_sqlite.sql"
+          vcpkg install sqlite3:x64-windows --disable-metrics
+          $root = Split-Path -Parent (Get-Command vcpkg.exe).Source
+          "LIB=$root\installed\x64-windows\lib;$env:LIB" >> $env:GITHUB_ENV
+          "$root\installed\x64-windows\bin" >> $env:GITHUB_PATH   # sqlite3.dll for the run
 
       - name: Install shards
-        run: shards install
+        shell: bash
+        # --skip-postinstall: image_processing_cr's postinstall is a
+        # comments-only no-op that Windows shards cannot execute as a
+        # file; skipped everywhere for consistency.
+        run: |
+          shards install --skip-postinstall 2>&1 | tee shards_ci.log
+          exit ${PIPESTATUS[0]}
 
       - name: Spec
-        run: crystal spec
+        shell: bash
+        run: |
+          crystal spec 2>&1 | tee spec_ci.log
+          exit ${PIPESTATUS[0]}
+
+      # Log tails into the step summary (visible on the run page without
+      # sign-in) and as error annotations. Keep to 4 lines per log:
+      # GitHub shows at most 10 error annotations per job, and both logs
+      # have to fit under the cap (spec_ci.log first — most interesting).
+      - name: "Diagnostics: dump log tails"
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### shards_ci.log tail (${{ matrix.os }})"
+            echo '```'
+            tail -n 40 shards_ci.log 2>/dev/null || true
+            echo '```'
+            echo "### spec_ci.log tail"
+            echo '```'
+            tail -n 60 spec_ci.log 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for log in spec_ci.log shards_ci.log; do
+            [ -f "$log" ] || continue
+            tail -n 4 "$log" | sed 's/^/::error::/'
+          done
+          [ -f shards_ci.log ] || [ -f spec_ci.log ] || \
+            echo "::error::no logs — the failure happened before Install shards"
