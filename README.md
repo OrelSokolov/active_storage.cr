@@ -159,10 +159,12 @@ The default `AS_TEST_URL` is `postgres://root@/crails_as_test?host=/var/run/post
 (PostgreSQL); any URL works — including `sqlite3:…` for local runs. The
 tables live in `db/ci_postgres.sql` / `db/ci_sqlite.sql`. CI runs the
 suite on GitHub Actions on Linux (live MinIO and PostgreSQL), macOS and
-Windows (PostgreSQL via choco, vips DLLs from the MXE build, `sqlite3.lib`
-via vcpkg) — the Windows spec link depends on `image_processing_cr`
-providing MSVC import libs for libvips/glib. The S3 group additionally
-needs MinIO on `127.0.0.1:9000` (buckets `as-oracle`, `as-crystal`);
+Windows (PostgreSQL via choco, vips DLLs and MSVC import libs from the
+MXE build, `sqlite3.lib` via vcpkg) — the Windows spec link needs
+`image_processing_cr` >= 1.14.2, whose windows branch links
+`libvips.lib` / `libglib-2.0.lib` / `libgobject-2.0.lib` by name. The
+S3 group additionally needs MinIO on `127.0.0.1:9000` (buckets
+`as-oracle`, `as-crystal`);
 without it those specs skip with a notice.
 Oracle cases recorded from activestorage 8.1.4: 27 core
 (`oracle/cases.rb`), 19 has_many_attached (`cases_many.rb`), 16

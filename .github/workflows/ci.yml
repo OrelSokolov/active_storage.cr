@@ -48,8 +48,8 @@ jobs:
   # binary links libvips (image_processing_cr), so each OS installs the
   # CLI tools, the dev libs and a local PostgreSQL; the S3 oracle group
   # skips itself with a notice when MinIO is not reachable (Linux starts
-  # one). On Windows this job provides the libvips DLLs for run time; the
-  # MSVC import libs for the link are image_processing_cr's business.
+  # one). On Windows this job provides the libvips DLLs for run time and
+  # the MXE archive's MSVC import libs for the link (through LIB).
   spec:
     name: Spec on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -166,9 +166,14 @@ jobs:
           $ff[0]
       # libvips (MXE build): bin/ on PATH gives the vips CLI and, above
       # all, libvips-42.dll plus the glib/gobject DLLs the FFI binding
-      # loads at run time. VIPS_HOME is exposed for the link side; the
-      # MSVC import libs for glib-2.0/gobject-2.0/libvips are up to
-      # image_processing_cr (its lib/ here holds MinGW .dll.a only).
+      # loads at run time. lib/ on LIB gives the MSVC import libraries
+      # libvips.lib / libglib-2.0.lib / libgobject-2.0.lib that
+      # image_processing_cr's windows branch links by name: Crystal
+      # appends ".lib" to the @[Link] name and looks it up in LIB — in its
+      # own pre-link check as much as in link.exe. CRYSTAL_LIBRARY_PATH is
+      # left alone: overriding it drops Crystal's runtime libs (pcre2-8,
+      # gc, iconv) from the search. Fail here, not in the spec link, when
+      # an import lib is missing.
       - name: "Windows: install vips"
         if: runner.os == 'Windows'
         shell: pwsh
@@ -178,8 +183,12 @@ jobs:
           Invoke-WebRequest https://github.com/libvips/build-win64-mxe/releases/download/v8.19.0/vips-dev-x64-all-8.19.0.zip -OutFile $zip
           Expand-Archive $zip -DestinationPath $dst
           $bin = (Get-ChildItem -Path $dst -Recurse -Filter vips.exe | Select-Object -First 1).DirectoryName
+          $root = Split-Path -Parent $bin
           Add-Content $env:GITHUB_PATH $bin
-          Add-Content $env:GITHUB_ENV "VIPS_HOME=$(Split-Path -Parent $bin)"
+          Add-Content $env:GITHUB_ENV "LIB=$root\lib;$env:LIB"
+          foreach ($lib in "libvips", "libglib-2.0", "libgobject-2.0") {
+            if (-not (Test-Path "$root\lib\$($lib).lib")) { throw "$($lib).lib is missing from the vips archive" }
+          }
       # PostgreSQL 16 (choco, service auto-started; user postgres /
       # password postgres) — the same setup as the other *.cr CIs, so the
       # suite runs against PostgreSQL on every OS.
